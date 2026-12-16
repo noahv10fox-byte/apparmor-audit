@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import io
+import json
+import sys
+
+import pytest
+
+from apparmor_audit.audit import (
+    AuditError,
+    audit_profile_text,
+    render_text,
+    result_to_dict,
+)
+from apparmor_audit.cli import main
+
+MIXED_PROFILE = """\
+#include <tunables/global>
+
+profile demo flags=(attach_disconnected, complain) {
+  #include <abstractions/base>
+  /usr/bin/demo r,
+  /etc/demo.conf r,
+  /etc/demo/** rw,
+  /proc/kcore r,
+  capability sys_admin,
+  capability net_bind_service,
+  mount,
+  deny /etc/shadow rw,
+  network,
+}
+
+profile /usr/sbin/strict {
+  /usr/sbin/strict ixr,
+  /etc/strict/** r,
+  /var/log/strict/** rw,
+  capability net_bind_service,
+  deny capability sys_module,
+}
+"""
+
+CLEAN_PROFILE = """\
+profile safe {
+  /usr/bin/safe ixr,
+  /etc/safe.conf r,
+  capability net_bind_service,
+  network inet stream,
+}
+"""
+
+
+def test_mixed_profiles_findings() -> None:
+    result = audit_profile_text(MIXED_PROFILE)
+    assert result.profiles == ("demo", "/usr/sbin/strict")
+    by_code = {}
+    for finding in result.findings:
+        by_code.setdefault(finding.code, []).append(finding)
+    assert [f.severity for f in by_code["complain-mode"]] == ["high"]
+    assert by_code["complain-mode"][0].profile == "demo"
+    subtrees = {(f.profile, f.message.split()[-1]): f for f in by_code["subtree-file-access"]}
+    assert ("demo", "/etc/demo/**") in subtrees
+    assert subtrees[("demo", "/etc/demo/**")].severity == "high"
+    assert ("/usr/sbin/strict", "/etc/strict/**") in subtrees
+    assert subtrees[("/usr/sbin/strict", "/etc/strict/**")].severity == "medium"
+    assert subtrees[("/usr/sbin/strict", "/var/log/strict/**")].severity == "high"
+    sensitive = by_code["sensitive-path"]
+    assert len(sensitive) == 1
+    assert sensitive[0].severity == "high"
+    assert "/proc/kcore" in sensitive[0].message
+    caps = [f for f in by_code["dangerous-capability"]]
+    assert len(caps) == 1
+    assert "sys_admin" in caps[0].message
+    assert by_code["dangerous-rule"][0].severity == "high"
+    assert "'mount' rule" in by_code["dangerous-rule"][0].message
+    assert by_code["broad-network"][0].severity == "medium"
+    assert not any("shadow" in f.message for f in result.findings)
+    assert not any("sys_module" in f.message for f in result.findings)
+
+
+def test_clean_profile() -> None:
+    result = audit_profile_text(CLEAN_PROFILE)
+    assert result.profiles == ("safe",)
+    assert result.findings == ()
+    text = render_text(result)
+    assert "profiles: 1 (safe)" in text
+    assert "findings: 0 (high=0, medium=0, low=0)" in text
+    assert "result: no AppArmor profile issues found by these static checks" in text
+
+
+def test_broad_root_all_caps_and_rule_keywords() -> None:
+    profile = """\
+profile wide {
+  /** rw,
+  audit /* r,
+  deny /** w,
+  capability,
+  ptrace,
+  pivot_root,
+  change_profile,
+  umount,
+}
+"""
+    result = audit_profile_text(profile)
+    codes = {finding.code for finding in result.findings}
+    assert {
+        "broad-file-access",
+        "all-capabilities",
+        "dangerous-rule",
+    } <= codes
+    broad = [f for f in result.findings if f.code == "broad-file-access"]
+    assert len(broad) == 2
+    severities = sorted(f.severity for f in broad)
+    assert severities == ["high", "medium"]
+    rules = [f for f in result.findings if f.code == "dangerous-rule"]
+    assert len(rules) == 4
+    assert any("umount" in f.message and f.severity == "medium" for f in rules)
+    assert not any("deny" in f.message for f in result.findings)
+
+
+def test_continuations_owner_prefix_and_multiple_capabilities() -> None:
+    profile = """\
+profile multi {
+  owner /usr/bin/tool r,
+}
+profile caps {
+  capability dac_override \\
+             sys_rawio,
+}
+"""
+    result = audit_profile_text(profile)
+    assert result.profiles == ("multi", "caps")
+    assert len(result.findings) == 2
+    assert all(f.code == "dangerous-capability" for f in result.findings)
+    assert all(f.profile == "caps" for f in result.findings)
+    messages = " ".join(f.message for f in result.findings)
+    assert "dac_override" in messages
+    assert "sys_rawio" in messages
+
+
+def test_unnamed_rules_and_sensitive_prefixes() -> None:
+    result = audit_profile_text(
+        "/etc/app.conf r,\n/usr/bin/thing ixr,\n/sys/kernel/security/** rw,\n"
+    )
+    assert result.profiles == ("<unnamed>",)
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.code == "sensitive-path"
+    assert finding.profile == "<unnamed>"
+    assert "/sys/kernel/security/**" in finding.message
+
+
+def test_empty_and_comment_only_inputs() -> None:
+    for text in ("", "   \n", "# comment\n   # another\n"):
+        with pytest.raises(AuditError, match="empty profile"):
+            audit_profile_text(text)
+
+
+def test_ignores_unknown_rules_and_profile_flags_enforce() -> None:
+    profile = """\
+profile plain flags=(attach_disconnected, enforce) {
+  dbus send bus=session,
+  /etc/plain.conf r,
+  /usr/bin/plain ixr,
+  include <abstractions/base>
+  network inet dgram,
+  /broken line,
+  @{PROC}/stat r,
+}
+"""
+    result = audit_profile_text(profile)
+    assert result.profiles == ("plain",)
+    assert result.findings == ()
+
+
+def test_render_and_dict() -> None:
+    result = audit_profile_text("/proc/kallsyms r,\nnetwork,\n")
+    text = render_text(result)
+    assert "profiles: 1 (<unnamed>)" in text
+    assert "findings: 2 (high=0, medium=2, low=0)" in text
+    assert "  [medium] sensitive-path:" in text
+    assert "  [medium] broad-network:" in text
+    assert "result: review the findings above" in text
+    data = result_to_dict(result)
+    assert data["profiles"] == ["<unnamed>"]
+    assert data["finding_count"] == 2
+    assert data["counts"] == {"high": 0, "medium": 2, "low": 0}
+    assert data["findings"][0]["code"] == "sensitive-path"
+    assert data["findings"][0]["profile"] == "<unnamed>"
+
+
+def test_cli_file_json_strict_stdin_and_errors(
+    tmp_path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "bad.profile"
+    bad.write_text(MIXED_PROFILE, encoding="utf-8")
+    good = tmp_path / "good.profile"
+    good.write_text(CLEAN_PROFILE, encoding="utf-8")
+
+    assert main([str(bad)]) == 0
+    out = capsys.readouterr().out
+    assert "profiles: 2" in out
+    assert "[high] complain-mode:" in out
+    assert main([str(bad), "--strict"]) == 1
+    assert "result: review the findings above" in capsys.readouterr().out
+    assert main([str(good), "--strict"]) == 0
+    assert "no AppArmor profile issues found" in capsys.readouterr().out
+
+    assert main([str(bad), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["finding_count"] == 8
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(CLEAN_PROFILE))
+    assert main(["-", "--json"]) == 0
+    stdin_data = json.loads(capsys.readouterr().out)
+    assert stdin_data["profiles"] == ["safe"]
+    assert stdin_data["finding_count"] == 0
+
+    empty = tmp_path / "empty.profile"
+    empty.write_text("# only a comment\n", encoding="utf-8")
+    assert main([str(empty)]) == 1
+    assert "empty profile" in capsys.readouterr().err
+
+    assert main([str(tmp_path / "missing.profile")]) == 1
+    assert "cannot read" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == "apparmor-audit 0.1.0"
