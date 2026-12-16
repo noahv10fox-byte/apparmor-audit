@@ -16,7 +16,7 @@ jobs:
           fetch-depth: 0
       - name: Apply patch and commit
         env:
-          PATCH_URL: "https://dpaste.com/C2YQ2R4ST.txt"
+          PATCH_URL: "https://dpaste.com/C7NRJ9RDY.txt"
         run: |
           set -euo pipefail
           curl -fsSL --retry 5 --retry-delay 2 "$PATCH_URL" -o /tmp/update.patch
