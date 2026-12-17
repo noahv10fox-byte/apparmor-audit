@@ -226,4 +226,139 @@ def test_cli_file_json_strict_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "apparmor-audit 0.1.0"
+    assert capsys.readouterr().out.strip() == "apparmor-audit 0.2.0"
+
+
+def test_quoted_paths_with_spaces_and_comments() -> None:
+    profile = """\
+profile "my app" flags=(complain) {
+  "/etc/shadow" r,
+  "/opt/my app/" rw,
+  "/etc/shadow # not a comment" r,
+  /usr/bin/app r, # trailing comment
+}
+"""
+    result = audit_profile_text(profile)
+    assert result.profiles == ("my app",)
+    assert any(f.code == "complain-mode" for f in result.findings)
+    sensitive = [f for f in result.findings if f.code == "sensitive-path"]
+    assert len(sensitive) == 1
+    assert "/etc/shadow" in sensitive[0].message
+
+
+def test_glob_and_variable_sensitive_paths() -> None:
+    profile = """\
+profile globs {
+  /proc/*core r,
+  @{PROC}/sysrq-trigger w,
+  /var/run/docker.sock rw,
+  /etc/{passwd,shadow} r,
+  /root/.ssh/** r,
+  /etc/ssh/ssh_host_rsa_key r,
+}
+"""
+    result = audit_profile_text(profile)
+    sensitive = [f for f in result.findings if f.code == "sensitive-path"]
+    messages = " ".join(f.message for f in sensitive)
+    for needle in (
+        "/proc/*core",
+        "@{PROC}/sysrq-trigger",
+        "/var/run/docker.sock",
+        "/etc/{passwd,shadow}",
+        "/etc/ssh/ssh_host_rsa_key",
+    ):
+        assert needle in messages
+    assert "/root/.ssh/**" in messages
+    assert all(f.severity == "high" for f in sensitive)
+
+
+def test_new_capabilities_and_change_hat() -> None:
+    profile = """\
+profile extra {
+  capability net_raw, audit_control sys_nice,
+  capability kill,
+  change_hat,
+  deny change_hat,
+}
+"""
+    result = audit_profile_text(profile)
+    caps = [f for f in result.findings if f.code == "dangerous-capability"]
+    cap_messages = " ".join(f.message for f in caps)
+    for name in ("net_raw", "audit_control", "sys_nice", "kill"):
+        assert f"capability {name}:" in cap_messages
+    rules = [f for f in result.findings if f.code == "dangerous-rule"]
+    assert len(rules) == 1
+    assert "change_hat" in rules[0].message
+
+
+def test_hats_and_unknown_variables_do_not_crash() -> None:
+    profile = """\
+^myhat {
+  @{UNKNOWN}/secret r,
+  /opt/{a,b}/** rw,
+}
+"""
+    result = audit_profile_text(profile)
+    assert "^myhat" in result.profiles
+    assert any(f.code == "subtree-file-access" for f in result.findings)
+
+
+def test_multiple_files_and_directory_scan(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "clean.profile").write_text(CLEAN_PROFILE, encoding="utf-8")
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    (nested / "risky.profile").write_text("/etc/shadow r,\n", encoding="utf-8")
+    (tmp_path / ".hidden").write_text("/etc/shadow r,\n", encoding="utf-8")
+
+    assert main([str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "clean.profile" in out
+    assert "risky.profile" in out
+    assert ".hidden" not in out
+    assert "total findings: 1 (high=1, medium=0, low=0)" in out
+
+    assert main([str(tmp_path), "--strict"]) == 1
+    capsys.readouterr()
+
+    assert main([str(tmp_path), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["file_count"] == 2
+    assert data["finding_count"] == 1
+    assert {item["path"] for item in data["files"]} == {
+        str(tmp_path / "clean.profile"),
+        str(nested / "risky.profile"),
+    }
+
+
+def test_binary_and_unreadable_inputs_are_reported(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    binary = tmp_path / "binary.profile"
+    binary.write_bytes(b"\xff\xfe\x00\x01")
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    profile = tmp_path / "ok.profile"
+    profile.write_text(CLEAN_PROFILE, encoding="utf-8")
+
+    assert main([str(binary), str(profile)]) == 1
+    captured = capsys.readouterr()
+    assert "not valid UTF-8" in captured.err
+    assert "profiles: 1 (safe)" in captured.out
+
+    assert main([str(empty_dir)]) == 1
+    assert "contains no files" in capsys.readouterr().err
+
+
+def test_fuzz_random_text_never_crashes() -> None:
+    import random
+
+    rng = random.Random(1337)
+    alphabet = 'abc /\\"{}*?@#,\n\t+-=()0123456789'
+    for _ in range(300):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 200)))
+        try:
+            result = audit_profile_text(text)
+        except AuditError:
+            continue
+        data = result_to_dict(result)
+        assert data["finding_count"] == len(result.findings)

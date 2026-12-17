@@ -2,6 +2,39 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-12-17
+
+### Added
+
+- Glob-aware sensitive path matching (`*`, `**`, `?`, `{a,b}`) and basic
+  variable expansion for `@{PROC}`, `@{sys}`, `@{HOME}` and `@{root}`.
+- New sensitive targets: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`,
+  `/etc/sudoers.d`, SSH host keys, `/root/.ssh`, container runtime sockets
+  and `/proc/kmsg`.
+- New capability checks (`net_raw`, `audit_control`, `ipc_lock`, `kill`,
+  `sys_nice`, `sys_resource`) and `change_hat` as a dangerous rule.
+- Directory and multi-file audits, hidden-path skipping and per-file errors
+  that do not stop the remaining audit.
+- JSON output for multi-file runs and clean errors for binary or non-UTF-8
+  input.
+
+### Changed
+
+- Quoted paths with spaces and `#` characters are parsed, and comments inside
+  quotes no longer truncate rules.
+- `abi` lines and brace-only lines are skipped explicitly.
+
+### Fixed
+
+- Profile headers with quoted names now parse correctly.
+- A comment or `#` inside a quoted path no longer breaks the rule.
+
+### Tests
+
+- Added tests for quoted paths, globs, variables, new checks, multi-file and
+  directory scans, binary input, empty directories and a 300-case random text
+  fuzz loop.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

@@ -8,26 +8,41 @@ from dataclasses import dataclass
 from typing import Any
 
 HEADER_RE = re.compile(
-    r"^\s*(?:profile\s+)?(?P<name>[^\s{]+)\s*"
+    r"^\s*(?:profile\s+)?(?P<name>\"[^\"]+\"|\S+)\s*"
     r"(?:flags\s*=\s*\((?P<flags>[^)]*)\))?\s*\{?\s*$"
 )
-BROAD_ROOT_RE = re.compile(r"^/(?:\*\*|\*|\{\*,\*\*\}|\{\*\*,\*\})(?:/.*)?$")
+BROAD_ROOT_RE = re.compile(r"^/(?:\*\*|\*(?:/\*\*)?|\{\*,\*\*\}|\{\*\*,\*\})(?:/.*)?$")
 CAPABILITY_RE = re.compile(r"^capability\b(?P<rules>.*)$")
+PERMS_RE = re.compile(r"^[A-Za-z]+$")
+BRACE_RE = re.compile(r"\{([^{}]*)\}")
+
+VARIABLES: dict[str, str] = {
+    "@{PROC}": "/proc",
+    "@{sys}": "/sys",
+    "@{HOME}": "/home/*",
+    "@{root}": "/",
+}
 
 DANGEROUS_CAPABILITIES: dict[str, tuple[str, str]] = {
+    "audit_control": ("medium", "can change kernel audit settings"),
     "bpf": ("medium", "can load eBPF programs"),
     "checkpoint_restore": ("medium", "can restore process checkpoints"),
     "dac_override": ("high", "can bypass file permission checks"),
     "dac_read_search": ("medium", "can bypass file read checks"),
+    "ipc_lock": ("medium", "can lock memory so it cannot be swapped"),
+    "kill": ("medium", "can send signals to any process"),
     "mac_admin": ("high", "can change MAC policy"),
     "mac_override": ("high", "can bypass MAC checks"),
     "net_admin": ("medium", "can change network configuration"),
+    "net_raw": ("medium", "can craft raw network packets"),
     "perfmon": ("medium", "can monitor performance events"),
     "sys_admin": ("high", "can perform broad system administration"),
     "sys_boot": ("high", "can reboot the system"),
     "sys_module": ("high", "can load and unload kernel modules"),
+    "sys_nice": ("medium", "can change scheduling priority"),
     "sys_ptrace": ("high", "can trace other processes"),
     "sys_rawio": ("high", "can access raw I/O and memory"),
+    "sys_resource": ("medium", "can change resource limits"),
     "sys_time": ("medium", "can change system time"),
     "syslog": ("medium", "can read kernel logs"),
 }
@@ -35,14 +50,26 @@ DANGEROUS_CAPABILITIES: dict[str, tuple[str, str]] = {
 DANGEROUS_PATHS: dict[str, tuple[str, str]] = {
     "/dev/kmem": ("high", "direct kernel memory device"),
     "/dev/mem": ("high", "direct physical memory device"),
+    "/etc/gshadow": ("high", "group password hashes"),
+    "/etc/shadow": ("high", "user password hashes"),
+    "/etc/ssh/ssh_host_ecdsa_key": ("high", "SSH host private key"),
+    "/etc/ssh/ssh_host_ed25519_key": ("high", "SSH host private key"),
+    "/etc/ssh/ssh_host_rsa_key": ("high", "SSH host private key"),
+    "/etc/sudoers": ("high", "can modify sudo policy"),
+    "/etc/sudoers.d": ("high", "can modify sudo policy drop-ins"),
     "/proc/kallsyms": ("medium", "kernel symbol addresses"),
     "/proc/kcore": ("high", "direct kernel memory"),
+    "/proc/kmsg": ("medium", "kernel log messages"),
     "/proc/sysrq-trigger": ("high", "can trigger kernel SysRq actions"),
+    "/root/.ssh": ("high", "root SSH keys and authorized_keys"),
+    "/run/containerd/containerd.sock": ("high", "container runtime control socket"),
     "/sys/kernel/debug": ("high", "kernel debug interfaces"),
     "/sys/kernel/security": ("high", "kernel security interfaces"),
+    "/var/run/docker.sock": ("high", "container runtime control socket"),
 }
 
 DANGEROUS_RULES: dict[str, tuple[str, str]] = {
+    "change_hat": ("high", "can switch to a child hat profile"),
     "change_profile": ("high", "can switch to another profile"),
     "mount": ("high", "can mount filesystems"),
     "pivot_root": ("high", "can replace the root mount namespace"),
@@ -73,7 +100,7 @@ def _logical_lines(text: str) -> list[str]:
     joined: list[str] = []
     pending = ""
     for raw in text.splitlines():
-        line = raw.split("#", 1)[0].rstrip()
+        line = _strip_comment(raw).rstrip()
         if line.endswith("\\"):
             pending += line[:-1] + " "
             continue
@@ -84,6 +111,26 @@ def _logical_lines(text: str) -> list[str]:
     if pending.strip():
         joined.append(pending.strip())
     return joined
+
+
+def _strip_comment(raw: str) -> str:
+    """Remove a comment that is not inside a double-quoted string."""
+
+    quoted = False
+    escaped = False
+    for index, char in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if char == "\\" and quoted:
+            escaped = True
+            continue
+        if char == '"':
+            quoted = not quoted
+            continue
+        if char == "#" and not quoted:
+            return raw[:index]
+    return raw
 
 
 def _strip_prefixes(line: str) -> str | None:
@@ -111,8 +158,111 @@ def _profile_name_from_header(line: str) -> tuple[str, list[str]] | None:
     return name, flags
 
 
+def _expand_variables(path: str) -> str:
+    for variable, replacement in VARIABLES.items():
+        path = path.replace(variable, replacement)
+    return path
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    """Translate the AppArmor glob subset used in file rules to a regex."""
+
+    pattern = _expand_variables(pattern)
+    out: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            if pattern[index : index + 2] == "**":
+                out.append(".*")
+                index += 2
+                while pattern[index : index + 1] == "*":
+                    index += 1
+                continue
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        elif char == "{":
+            match = BRACE_RE.match(pattern, index)
+            if match:
+                options = [
+                    re.escape(_glob_to_regex_inner(option)) for option in match.group(1).split(",")
+                ]
+                out.append("(?:" + "|".join(options) + ")")
+                index = match.end()
+                continue
+            out.append(re.escape(char))
+        elif char == "@" and pattern[index : index + 2] == "@{":
+            end = pattern.find("}", index)
+            if end != -1:
+                # Unknown variable: treat the whole token as a wildcard segment.
+                out.append("[^/]*")
+                index = end + 1
+                continue
+            out.append(re.escape(char))
+        else:
+            out.append(re.escape(char))
+        index += 1
+    return re.compile("^" + "".join(out) + "$")
+
+
+def _glob_to_regex_inner(pattern: str) -> str:
+    """Translate the inside of a brace group (no anchors)."""
+
+    pattern = _expand_variables(pattern)
+    out: list[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "*":
+            if pattern[index : index + 2] == "**":
+                out.append(".*")
+                index += 2
+                while pattern[index : index + 1] == "*":
+                    index += 1
+                continue
+            out.append("[^/]*")
+        elif char == "?":
+            out.append("[^/]")
+        else:
+            out.append(re.escape(char))
+        index += 1
+    return "".join(out)
+
+
 def _matches_sensitive(path: str, target: str) -> bool:
-    return path == target or path.startswith(target + "/") or path.startswith(target + "*")
+    expanded = _expand_variables(path)
+    regex = _glob_to_regex(expanded)
+    if regex.match(target):
+        return True
+    # A literal path that starts with the target still denotes the target tree.
+    return (
+        expanded == target or expanded.startswith(target + "/") or expanded.startswith(target + "*")
+    )
+
+
+def _split_rule(line: str) -> tuple[str, list[str]]:
+    """Split a rule into the first token (path) and the remaining tokens."""
+
+    if line.startswith('"'):
+        end = 1
+        escaped = False
+        while end < len(line):
+            char = line[end]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                break
+            end += 1
+        path = line[1:end]
+        rest = line[end + 1 :].strip()
+        return path, rest.split() if rest else []
+    parts = line.split(None, 1)
+    path = parts[0]
+    rest = parts[1] if len(parts) > 1 else ""
+    return path, rest.split()
 
 
 def _rule_finding(
@@ -183,13 +333,15 @@ def _rule_finding(
         )
         return
 
-    path = tokens[0].strip('"')
-    if len(tokens) < 2 or not (path.startswith("/") or path.startswith("@")):
+    path, rest_tokens = _split_rule(line)
+    if len(rest_tokens) < 1 or not (
+        path.startswith("/") or path.startswith("@") or path.startswith("**")
+    ):
         return
-    perms = tokens[1].strip(",")
-    if not perms or not all(char.isalpha() for char in perms):
+    perms = rest_tokens[0].strip(",")
+    if not PERMS_RE.match(perms):
         return
-    write_access = "w" in perms or "a" in perms
+    write_access = any(char in perms for char in ("w", "a"))
     if path.startswith("/") and BROAD_ROOT_RE.match(path):
         severity = "high" if write_access else "medium"
         add(
@@ -239,7 +391,7 @@ def audit_profile_text(text: str) -> AuditResult:
         return name
 
     for line in lines:
-        if line.startswith("include ") or line.startswith("#include"):
+        if line.startswith("include ") or line.startswith("#include") or line.startswith("abi "):
             continue
         header = _profile_name_from_header(line)
         if header is not None:
@@ -261,7 +413,7 @@ def audit_profile_text(text: str) -> AuditResult:
                         )
                     )
             continue
-        if line in {"{", "}"} or line.endswith("{"):
+        if line in {"{", "}", "},"} or line.endswith("{"):
             continue
         if line.startswith("}"):
             continue
