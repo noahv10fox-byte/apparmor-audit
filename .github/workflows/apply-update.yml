@@ -22,8 +22,7 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL "$PATCH_URL" -o /tmp/update.patch
-          git apply --whitespace=nowarn /tmp/update.patch
-          git rm -q .github/workflows/apply-update.yml
+          git apply --whitespace=nowarn --exclude='.github/workflows/*' /tmp/update.patch
           git add -A
           git -c user.name="Ciberespai Team" -c user.email="noahv10fox@gmail.com" commit -m "$COMMIT_MSG"
           git -c user.name="Ciberespai Team" -c user.email="noahv10fox@gmail.com" push
