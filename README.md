@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-_Version: 0.2.0_
+_Version: 0.3.0_
 
 `apparmor-audit` reads AppArmor profile text offline and reports risky rules:
 complain mode, broad file access, sensitive paths (including wildcard and
@@ -123,6 +123,32 @@ apparmor-audit - < demo.profile
   `^hat {`) starts a new profile context; rules before any header use
   `<unnamed>`. Includes, `abi` lines and brace-only lines are skipped.
 
+## CI integration (0.3.0)
+
+The audit can run as a CI gate:
+
+```sh
+# SARIF 2.1.0 for code scanning dashboards
+apparmor-audit demo.profile --format sarif > apparmor-audit.sarif
+
+# Gate only on high findings, hide low findings from reports
+apparmor-audit demo.profile --fail-on high --min-severity medium
+
+# Accept current findings, then fail only on new ones
+apparmor-audit demo.profile --write-baseline baseline.json
+apparmor-audit demo.profile --baseline baseline.json --fail-on medium
+
+# Suppress accepted findings with a code and an optional path glob
+printf 'weak-setting sysctl.d/*\n' > .auditignore
+apparmor-audit demo.profile --ignore .auditignore --fail-on high
+```
+
+`--fail-on` accepts `none`, `low`, `medium` or `high`; `--strict` still means
+"fail on any finding". `--format` accepts `text`, `json` or `sarif`, and
+`--json` remains an alias for JSON. Baseline files store stable fingerprints
+built from the rule code and message, not line numbers. `.auditignore` lines
+use `<code> [path-glob]` and `#` comments.
+
 ## Limits
 
 - This is a text heuristic, not an AppArmor policy validator. Includes are not
@@ -145,6 +171,9 @@ apparmor-audit - < demo.profile
   size cap and no archive support.
 - The tool only reads supplied text and never loads, compiles or tests an
   AppArmor profile.
+
+- - Baseline fingerprints cover the rule code and message only; two identical
+  findings in different profiles share one accepted fingerprint.
 
 ## Development
 

@@ -25,6 +25,8 @@ VARIABLES: dict[str, str] = {
 
 DANGEROUS_CAPABILITIES: dict[str, tuple[str, str]] = {
     "audit_control": ("medium", "can change kernel audit settings"),
+    "audit_read": ("low", "can read kernel audit logs"),
+    "block_suspend": ("low", "can block system suspend and hibernation"),
     "bpf": ("medium", "can load eBPF programs"),
     "checkpoint_restore": ("medium", "can restore process checkpoints"),
     "dac_override": ("high", "can bypass file permission checks"),
@@ -37,6 +39,7 @@ DANGEROUS_CAPABILITIES: dict[str, tuple[str, str]] = {
     "net_raw": ("medium", "can craft raw network packets"),
     "perfmon": ("medium", "can monitor performance events"),
     "sys_admin": ("high", "can perform broad system administration"),
+    "sys_chroot": ("medium", "can change the root directory of processes"),
     "sys_boot": ("high", "can reboot the system"),
     "sys_module": ("high", "can load and unload kernel modules"),
     "sys_nice": ("medium", "can change scheduling priority"),
@@ -53,7 +56,11 @@ DANGEROUS_PATHS: dict[str, tuple[str, str]] = {
     "/etc/gshadow": ("high", "group password hashes"),
     "/etc/shadow": ("high", "user password hashes"),
     "/etc/ssh/ssh_host_ecdsa_key": ("high", "SSH host private key"),
+    "/etc/gshadow-": ("high", "group password hashes backup"),
+    "/etc/kubernetes/admin.conf": ("high", "cluster administrator credentials"),
+    "/etc/shadow-": ("high", "user password hashes backup"),
     "/etc/ssh/ssh_host_ed25519_key": ("high", "SSH host private key"),
+    "/run/podman/podman.sock": ("high", "container runtime control socket"),
     "/etc/ssh/ssh_host_rsa_key": ("high", "SSH host private key"),
     "/etc/sudoers": ("high", "can modify sudo policy"),
     "/etc/sudoers.d": ("high", "can modify sudo policy drop-ins"),

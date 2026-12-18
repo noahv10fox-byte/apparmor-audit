@@ -226,7 +226,7 @@ def test_cli_file_json_strict_stdin_and_errors(
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
     assert exc.value.code == 0
-    assert capsys.readouterr().out.strip() == "apparmor-audit 0.2.0"
+    assert capsys.readouterr().out.strip() == "apparmor-audit 0.3.0"
 
 
 def test_quoted_paths_with_spaces_and_comments() -> None:

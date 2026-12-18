@@ -7,10 +7,21 @@ import json
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__
 from .audit import AuditError, AuditResult, audit_profile_text, render_text, result_to_dict
+from .gate import (
+    GateError,
+    add_ci_options,
+    build_sarif,
+    emit_format,
+    finalize,
+    suppression_line,
+)
+
+TOOL = "apparmor-audit"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -26,11 +37,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="AppArmor profile file, directory, or - for stdin",
     )
     parser.add_argument("--json", action="store_true", help="emit the audit as JSON")
-    parser.add_argument(
-        "--strict",
-        action="store_true",
-        help="exit with code 1 when a profile has findings",
-    )
+    add_ci_options(parser, "exit with code 1 when a profile has findings")
     return parser
 
 
@@ -103,31 +110,75 @@ def main(argv: Sequence[str] | None = None) -> int:
             continue
         results.append((label, result))
 
+    records: list[dict[str, object]] = []
+    owners: list[tuple[int, int]] = []
+    for ri, (label, result) in enumerate(results):
+        for fi, finding in enumerate(result.findings):
+            records.append(
+                {
+                    "path": label,
+                    "line": 1,
+                    "code": finding.code,
+                    "severity": finding.severity,
+                    "message": finding.message,
+                }
+            )
+            owners.append((ri, fi))
+    try:
+        outcome = finalize(records, args, tool=TOOL, version=__version__)
+    except GateError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    filtered: list[tuple[str, AuditResult]] = []
+    for ri, (label, result) in enumerate(results):
+        indexes = {i for i, (r, _) in enumerate(owners) if r == ri and i in outcome.kept_ids}
+        kept = tuple(
+            finding
+            for fi, finding in enumerate(result.findings)
+            if any(r == ri and f == fi for i, (r, f) in enumerate(owners) if i in indexes)
+        )
+        filtered.append((label, replace(result, findings=kept)))
+
     single = len(args.paths) == 1 and (args.paths[0] == "-" or Path(args.paths[0]).is_file())
-    total = sum(len(result.findings) for _, result in results)
+    total = sum(len(result.findings) for _, result in filtered)
     counts: Counter[str] = Counter()
-    for _, result in results:
+    for _, result in filtered:
         counts.update(finding.severity for finding in result.findings)
 
-    if args.json:
-        if single and len(results) == 1:
-            print(json.dumps(result_to_dict(results[0][1]), indent=2))
+    fmt = emit_format(args)
+    if fmt == "sarif":
+        print(
+            json.dumps(
+                build_sarif(
+                    TOOL, __version__, outcome.kept, suppressed_count=len(outcome.suppressed)
+                ),
+                indent=2,
+            )
+        )
+    elif fmt == "json":
+        if single and len(filtered) == 1:
+            payload: dict[str, object] = result_to_dict(filtered[0][1])
         else:
             payload = {
-                "file_count": len(results),
+                "file_count": len(filtered),
                 "finding_count": total,
                 "counts": {
                     "high": counts.get("high", 0),
                     "medium": counts.get("medium", 0),
                     "low": counts.get("low", 0),
                 },
-                "files": [{"path": label, **result_to_dict(result)} for label, result in results],
+                "files": [{"path": label, **result_to_dict(result)} for label, result in filtered],
             }
-            print(json.dumps(payload, indent=2))
-    elif single and len(results) == 1:
-        print(render_text(results[0][1]))
+        if outcome.suppressed:
+            payload["suppressed_count"] = len(outcome.suppressed)
+        print(json.dumps(payload, indent=2))
+    elif single and len(filtered) == 1:
+        print(render_text(filtered[0][1]))
+        if outcome.suppressed:
+            print(suppression_line(outcome))
     else:
-        for index, (label, result) in enumerate(results):
+        for index, (label, result) in enumerate(filtered):
             if index:
                 print()
             print(f"== {label}")
@@ -138,7 +189,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(high={counts.get('high', 0)}, medium={counts.get('medium', 0)}, "
             f"low={counts.get('low', 0)})"
         )
+        if outcome.suppressed:
+            print(suppression_line(outcome))
 
-    if had_error or (args.strict and total > 0):
+    if had_error or outcome.should_fail():
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
